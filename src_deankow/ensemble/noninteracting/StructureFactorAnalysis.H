@@ -23,7 +23,7 @@ public:
 
     void ReadParameters (amrex::ParmParse& pp);
     void Validate (int max_level, int alg_type, bool particles_enabled,
-                   amrex::Geometry const& geom);
+                   amrex::Geometry const& geom, int plot_int);
 
     [[nodiscard]] bool Enabled () const;
     [[nodiscard]] bool SamplesThisStep (int step) const;
@@ -44,6 +44,9 @@ private:
     std::string m_mode;
     std::string m_plot_file {"plt_SF_density"};
     int m_zero_avg = 1;
+    // 0: each write is the cumulative average since the first sample (default)
+    // 1: each write is the single sample taken at that step (snapshot)
+    int m_snapshot = 0;
     bool m_use_spde = false;
     bool m_use_particle = false;
     bool m_initialized = false;

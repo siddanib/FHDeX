@@ -44,7 +44,7 @@ struct StructureFactorBatchedPencilSF
         running_sum.assign(nx, amrex::Real(0.0));
     }
 
-    void sample (amrex::MultiFab const& phi, int src_comp)
+    void sample (amrex::MultiFab const& phi, int src_comp, bool reset)
     {
         BL_PROFILE("StructureFactorBatchedPencilSF::sample");
 
@@ -82,7 +82,8 @@ struct StructureFactorBatchedPencilSF
         amrex::ParallelDescriptor::ReduceRealSum(host_mode_sum.data(), nx);
 
         for (int i = 0; i < nx; ++i) {
-            running_sum[i] += host_mode_sum[i];
+            // reset: keep only this sample (snapshot mode)
+            running_sum[i] = reset ? host_mode_sum[i] : running_sum[i] + host_mode_sum[i];
         }
     }
 
@@ -147,6 +148,7 @@ StructureFactorAnalysis::ReadParameters (amrex::ParmParse& pp)
     pp.query("do_1D", m_do_1D);
     pp.query("sf_plot_file", m_plot_file);
     pp.query("sf_zero_avg", m_zero_avg);
+    pp.query("sf_snapshot", m_snapshot);
 }
 
 bool
@@ -170,12 +172,14 @@ StructureFactorAnalysis::WritesThisStep (int step, int plot_int) const
            m_sample_count > 0 &&
            plot_int > 0 &&
            step > m_n_steps_skip &&
-           step % plot_int == 0;
+           step % plot_int == 0 &&
+           // snapshot mode: only write a structure factor sampled at this very step
+           (m_snapshot == 0 || SamplesThisStep(step));
 }
 
 void
 StructureFactorAnalysis::Validate (int max_level, int alg_type, bool particles_enabled,
-                                   amrex::Geometry const& geom)
+                                   amrex::Geometry const& geom, int plot_int)
 {
     m_use_spde = false;
     m_use_particle = false;
@@ -195,6 +199,19 @@ StructureFactorAnalysis::Validate (int max_level, int alg_type, bool particles_e
     }
     if (m_zero_avg != 0 && m_zero_avg != 1) {
         amrex::Abort("sf_zero_avg must be 0 or 1.");
+    }
+    if (m_snapshot != 0 && m_snapshot != 1) {
+        amrex::Abort("sf_snapshot must be 0 or 1.");
+    }
+    if (m_snapshot == 1) {
+        // Structure factors are written every amr.plot_int steps; in snapshot
+        // mode every write step must also be a sample step.
+        if (plot_int <= 0) {
+            amrex::Abort("sf_snapshot = 1 requires amr.plot_int > 0.");
+        }
+        if (plot_int % m_struct_fact_int != 0) {
+            amrex::Abort("sf_snapshot = 1 requires amr.plot_int to be a multiple of struct_fact_int.");
+        }
     }
     if (m_do_1D == 1 && geom.Domain().length(0) <= 1) {
         amrex::Abort("do_1D structure-factor analysis requires more than one x cell.");
@@ -307,22 +324,23 @@ StructureFactorAnalysis::Sample (amrex::MultiFab const& phi, amrex::Geometry con
         amrex::MultiFab particle_density;
         if (m_use_spde) {
             SpectralAnalysis::CopyDensityComponent(phi, spde_density, 0);
-            m_spde.FortStructure(spde_density);
+            m_spde.FortStructure(spde_density, m_snapshot);
         }
         if (m_use_particle) {
             SpectralAnalysis::CopyDensityComponent(phi, particle_density, 1);
-            m_particle.FortStructure(particle_density);
+            m_particle.FortStructure(particle_density, m_snapshot);
         }
     } else {
         if (m_use_spde) {
-            m_spde_pencils->sample(phi, 0);
+            m_spde_pencils->sample(phi, 0, m_snapshot == 1);
         }
         if (m_use_particle) {
-            m_particle_pencils->sample(phi, 1);
+            m_particle_pencils->sample(phi, 1, m_snapshot == 1);
         }
     }
 
-    ++m_sample_count;
+    // snapshot mode: the accumulators hold exactly one sample after each Sample()
+    m_sample_count = (m_snapshot == 1) ? 1 : m_sample_count + 1;
 }
 
 void

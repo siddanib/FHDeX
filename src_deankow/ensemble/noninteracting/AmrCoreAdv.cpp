@@ -1306,7 +1306,7 @@ AmrCoreAdv::ReadParameters ( amrex::Vector<int>& bc_lo, amrex::Vector<int>& bc_h
 #ifdef AMREX_PARTICLES
     particles_enabled = particleData.UsingParticles();
 #endif
-    m_structure_factor->Validate(max_level, alg_type, particles_enabled, Geom(0));
+    m_structure_factor->Validate(max_level, alg_type, particles_enabled, Geom(0), plot_int);
     m_intermediate_scattering->Validate(max_level, alg_type, particles_enabled, Geom(0),
                                         m_structure_factor->Do1D(),
                                         m_structure_factor->Mode());
