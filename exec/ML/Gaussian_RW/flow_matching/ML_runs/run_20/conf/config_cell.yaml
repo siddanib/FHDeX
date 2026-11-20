@@ -1,0 +1,28 @@
+# run_20 stage 1: flow matching of the cell outflow model at the fixed centre p0 (train_cell.py, PLAN.md step 5).
+val_file: validation/val_set.pt   # make_validation.py (relative to run_20; hydra.job.chdir is off)
+n_scale: 51                 # inputs (counts and crossings) are divided by this
+n_min: 1
+n_max: 50
+max_iter: 400000
+n_iter_per_epoch: 1000
+pool_size: 16              # independent systems per batched walker call (one per iteration)
+learning_rate: 1.e-5        # block 1 cyclic 1e-5 <-> 1e-4; block 2 onwards 1e-6 <-> 1e-5
+max_lr: 1.e-4
+seed: 0
+deq:                        # multiplicative-scale dequantization (cells.dequantize); enabled: true for the
+  enabled: false            # dequantized model (no one-particle rule at inference)
+  sigma: 0.3333             # s = 1 + eps / N, eps ~ N(0, sigma^2): 3 sigma = 1 count
+  dilute_frac: 0.2          # fraction of N = 1 samples with s log-uniform in [dilute_min, 1]
+  dilute_min: 0.01
+compile: false              # batch size and history length vary per iteration
+model:
+  history_length: 10        # per minibatch uniform in 0..history_length
+  n_layers: 2
+  d_model: 256
+  n_head: 4
+  dropout: 0.
+  act_func:
+    _target_: "torch.nn.ReLU"
+  residual_con: true
+  file_name: ""             # checkpoint to resume from ("" = from scratch)
+  epoch_start: 0

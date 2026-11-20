@@ -1,0 +1,25 @@
+This case trains a cell outflow model for non-interacting Gaussian walkers (the run_17/19 system:
+periodic, 185 cells, nmoves=1). Each cell with N_i > 0 predicts its departures (d_L, d_R) through
+its left and right faces; arrivals follow from the neighbours, a_L(i) = d_R(i-1), a_R(i) = d_L(i+1),
+and N' = N + a_L + a_R - d_L - d_R. Positivity, 0 <= d_L + d_R <= N_i, holds by construction.
+
+Model (model_reflect_cell.py, Flow_Transformer_Cell): a flow from the free multinomial of the cell
+count (binomial_base.py) in the sqrt(f) chart at the fixed centre p0 = 0.0691 (cell_geometry.py).
+It is conditioned on the cell's count history and the lags of (d_L, a_L, a_R, d_R), with history
+length uniform in 0..10. Inputs are divided by n_scale = 51. The model is mirror-symmetrised.
+
+Files:
+  fkt.py, cells.py      particle walkers and on-the-fly training data (fkt.py copied from run_19)
+  make_validation.py    writes validation/val_set.pt (its F(k,t) targets were taken from run_19's
+                        validation set; the committed val_set.pt already contains them)
+  train_cell.py         stage 1 flow-matching training, conf/config_cell.yaml
+  rollout_cell.py       closed-loop rollout (inference)
+
+Training: python train_cell.py hydra.run.dir=outputs/stage1_block1
+  (block 1: cyclic learning rate 1e-5 <-> 1e-4; log in logs/stage1_block1.log;
+   best checkpoint outputs/stage1_block1/flow_cell_best.tar, epoch 371, val_loss 2.1698)
+
+INFERENCE, cells with 0 < N_i < 1 (never seen in training; OP_MODE=round, the default):
+The model is called with current count 1. Past counts and crossings below 1 are replaced by a 0/1
+draw with that probability; values >= 1 are kept. The departures are then multiplied by N_i. The
+base noise and the rounding uniforms are saved per step, so a rollout can be replayed exactly.
