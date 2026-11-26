@@ -13,6 +13,7 @@ CEXE_headers += SpectralAnalysisUtils.H
 CEXE_headers += bc_fill.H
 CEXE_headers += ExternalPotential.H
 CEXE_headers += FluxMode.H
+CEXE_headers += CellFlowChart.H
 CEXE_headers += Kernels.H 
 CEXE_headers += Tagging.H
 CEXE_headers += mykernel.H

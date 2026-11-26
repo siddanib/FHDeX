@@ -5,6 +5,7 @@
 #include <AMReX_MultiFab.H>
 #include <AMReX_BCRec.H>
 
+#include <CellFlowChart.H>
 #include <ExternalPotential.H>
 #include <FluxMode.H>
 #include <torch/script.h>
@@ -29,6 +30,15 @@ struct MLFluxContext {
     const amrex::MultiFab* phi_hist = nullptr;
     amrex::Array<amrex::MultiFab*, AMREX_SPACEDIM> flux_hist = {};
     torch::jit::script::Module* module = nullptr;
+    // flux_mode = ml_cell: departure history (in), this step's history crossings (out, 2 comps),
+    // chart of the base, history of totals instead of the diffusive part, fraction of limited cells (out)
+    const amrex::MultiFab* dep_hist = nullptr;
+    amrex::MultiFab* dep_hist_new = nullptr;
+    CellFlowChart chart = {};
+    bool hist_total = false;
+    amrex::Real* limited_frac = nullptr;
+    // optional out: total departures D_L, D_R of this step (2 comps), for the plotfiles
+    amrex::MultiFab* dep_total = nullptr;
 #ifdef AMREX_USE_GPU	    
     bool use_cuda = true;
 #else

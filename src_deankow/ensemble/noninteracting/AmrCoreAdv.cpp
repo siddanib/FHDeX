@@ -206,6 +206,7 @@ AmrCoreAdv::AmrCoreAdv ()
     phi_old.resize(nlevs_max);
     m_phi_hist.resize(nlevs_max);
     m_flux_hist.resize(nlevs_max);
+    m_dep_hist.resize(nlevs_max);
     m_ml_hist_count.resize(nlevs_max, 0);
 
     bcs.resize(1);     // Setup 1-component
@@ -231,6 +232,9 @@ AmrCoreAdv::AmrCoreAdv ()
             amrex::Abort("Invalid bc_hi");
         }
     }
+#ifdef AMREX_PARTICLES
+    particleData.SetWallBoundaries(bcs[0]);
+#endif
 
     // stores fluxes at coarse-fine interface for synchronization
     // this will be sized "nlevs_max+1"
@@ -243,9 +247,9 @@ AmrCoreAdv::AmrCoreAdv ()
     // lev-1 and lev.
     fillpatcher.resize(nlevs_max+1);
 
-    if (m_flux_mode == FluxMode::ml) {
+    if (UsesMLModel()) {
         if (m_ml_model_file.empty()) {
-            amrex::Abort("flux_mode=ml requires ml_model_file to be set.");
+            amrex::Abort("flux_mode=ml and ml_cell require ml_model_file to be set.");
         }
 #ifdef AMREX_USE_CUDA
         const auto ml_device = torch::Device(torch::kCUDA, amrex::Gpu::Device::deviceId());
@@ -659,14 +663,25 @@ AmrCoreAdv::RemakeLevel (int lev, Real time, const BoxArray& ba,
         flux_reg[lev] = std::make_unique<FluxRegister>(ba, dm, refRatio(lev-1), lev, ncomp);
     }
 
-    if (m_flux_mode == FluxMode::ml && m_ml_history_len > 0) {
+    if (UsesMLModel() && m_ml_history_len > 0) {
         auto new_hist = std::make_unique<MultiFab>(ba, dm, m_ml_history_len, m_ml_history_ngrow);
         new_hist->setVal(amrex::Real(0.0));
         if (m_phi_hist[lev]) {
             new_hist->ParallelCopy(*m_phi_hist[lev], 0, 0, m_ml_history_len);
         }
         m_phi_hist[lev].swap(new_hist);
+    }
 
+    if (m_flux_mode == FluxMode::ml_cell && m_ml_history_len > 0) {
+        auto new_dep_hist = std::make_unique<MultiFab>(ba, dm, 2*m_ml_history_len, m_ml_history_ngrow);
+        new_dep_hist->setVal(amrex::Real(0.0));
+        if (m_dep_hist[lev]) {
+            new_dep_hist->ParallelCopy(*m_dep_hist[lev], 0, 0, 2*m_ml_history_len);
+        }
+        m_dep_hist[lev].swap(new_dep_hist);
+    }
+
+    if (m_flux_mode == FluxMode::ml && m_ml_history_len > 0) {
         for (int d = 0; d < AMREX_SPACEDIM; ++d) {
             BoxArray fba = ba;
             fba.surroundingNodes(d);
@@ -693,11 +708,12 @@ AmrCoreAdv::ClearLevel (int lev)
 {
     phi_new[lev].clear();
     phi_old[lev].clear();
-    if (m_flux_mode == FluxMode::ml) {
+    if (UsesMLModel()) {
         m_phi_hist[lev].reset();
         for (int d = 0; d < AMREX_SPACEDIM; ++d) {
             m_flux_hist[lev][d].reset();
         }
+        m_dep_hist[lev].reset();
         m_ml_hist_count[lev] = 0;
     }
     flux_reg[lev].reset(nullptr);
@@ -1003,18 +1019,24 @@ AmrCoreAdv::InitializeExternalPotentialXLevel0 (amrex::MultiFab& phi, amrex::Rea
 void
 AmrCoreAdv::InitMLHistoryLevel (int lev, const BoxArray& ba, const DistributionMapping& dm)
 {
-    if (m_flux_mode != FluxMode::ml || m_ml_history_len <= 0) {
+    if (!UsesMLModel() || m_ml_history_len <= 0) {
         return;
     }
 
     m_phi_hist[lev] = std::make_unique<MultiFab>(ba, dm, m_ml_history_len, m_ml_history_ngrow);
     m_phi_hist[lev]->setVal(amrex::Real(0.0));
 
-    for (int d = 0; d < AMREX_SPACEDIM; ++d) {
-        BoxArray fba = ba;
-        fba.surroundingNodes(d);
-        m_flux_hist[lev][d] = std::make_unique<MultiFab>(fba, dm, m_ml_history_len, 0);
-        m_flux_hist[lev][d]->setVal(amrex::Real(0.0));
+    if (m_flux_mode == FluxMode::ml) {
+        for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+            BoxArray fba = ba;
+            fba.surroundingNodes(d);
+            m_flux_hist[lev][d] = std::make_unique<MultiFab>(fba, dm, m_ml_history_len, 0);
+            m_flux_hist[lev][d]->setVal(amrex::Real(0.0));
+        }
+    } else {
+        // ml_cell: (d_L, d_R) per past step, ghost cells for the neighbours' departures (arrivals)
+        m_dep_hist[lev] = std::make_unique<MultiFab>(ba, dm, 2*m_ml_history_len, m_ml_history_ngrow);
+        m_dep_hist[lev]->setVal(amrex::Real(0.0));
     }
 
     m_ml_hist_count[lev] = 0;
@@ -1026,7 +1048,7 @@ AmrCoreAdv::InitMLHistoryLevel (int lev, const BoxArray& ba, const DistributionM
 void
 AmrCoreAdv::UpdateMLPhiHistory (int lev)
 {
-    if (m_flux_mode != FluxMode::ml || m_ml_history_len <= 0) {
+    if (!UsesMLModel() || m_ml_history_len <= 0) {
         return;
     }
 
@@ -1065,6 +1087,41 @@ AmrCoreAdv::UpdateMLPhiHistory (int lev)
 
         m_ml_hist_count[lev] = hist_len;
     }
+}
+
+// ml_cell: push this step's departures dep_new (2 components: d_L, d_R, in particles) into the
+// departure history. Call before UpdateMLPhiHistory, which advances m_ml_hist_count.
+void
+AmrCoreAdv::UpdateMLCellDepHistory (int lev, const MultiFab& dep_new)
+{
+    if (m_flux_mode != FluxMode::ml_cell || m_ml_history_len <= 0) {
+        return;
+    }
+
+    AMREX_ASSERT(m_dep_hist[lev]);
+
+    auto& dep_hist = *m_dep_hist[lev];
+    const int hist_len = m_ml_history_len;
+    const int count = m_ml_hist_count[lev];
+
+    if (count < hist_len) {
+        amrex::MultiFab::Copy(dep_hist, dep_new, 0, 2*count, 2, 0);
+    }
+    else {
+        if (hist_len > 1) {
+            // History full: shift left by one step (2 components) to keep the most recent hist_len entries.
+            amrex::MultiFab dep_hist_copy(dep_hist.boxArray(),
+                                          dep_hist.DistributionMap(),
+                                          dep_hist.nComp()-2, 0);
+            amrex::MultiFab::Copy(dep_hist_copy, dep_hist, 2, 0,
+                                  dep_hist.nComp()-2, 0);
+            amrex::MultiFab::Swap(dep_hist, dep_hist_copy, 0, 0,
+                                  dep_hist.nComp()-2, 0);
+        }
+        amrex::MultiFab::Copy(dep_hist, dep_new, 0, 2*(hist_len-1), 2, 0);
+    }
+
+    dep_hist.FillBoundary(Geom(lev).periodicity());
 }
 
 // tag all cells for refinement
@@ -1161,11 +1218,11 @@ AmrCoreAdv::ReadParameters ( amrex::Vector<int>& bc_lo, amrex::Vector<int>& bc_h
         if (m_ml_history_len < 0 || m_ml_history_ngrow < 0) {
             amrex::Abort("ml_history_len and ml_history_ngrow must be non-negative.");
         }
-        if (m_flux_mode == FluxMode::ml && m_ml_history_len < 0) {
-            amrex::Abort("ml_history_len must be >= 0 when flux_mode=ml.");
+        if (UsesMLModel() && m_ml_history_len < 0) {
+            amrex::Abort("ml_history_len must be >= 0 when flux_mode=ml or ml_cell.");
         }
-        if (m_flux_mode == FluxMode::ml && m_ml_history_ngrow < 1) {
-            amrex::Abort("ml_history_ngrow must be >= 1 when flux_mode=ml.");
+        if (UsesMLModel() && m_ml_history_ngrow < 1) {
+            amrex::Abort("ml_history_ngrow must be >= 1 when flux_mode=ml or ml_cell.");
         }
         if (m_ml_load_batch_size < 1) {
             amrex::Abort("ml_load_batch_size must be >= 1.");
@@ -1198,6 +1255,13 @@ AmrCoreAdv::ReadParameters ( amrex::Vector<int>& bc_lo, amrex::Vector<int>& bc_h
         pp.query("ml_output_std_fctr", m_ml_output_std_fctr);
         m_quantize_ml_output = false;
         pp.query("quantize_ml_output", m_quantize_ml_output);
+        m_ml_cell_p0 = amrex::Real(0.0691);
+        pp.query("ml_cell_p0", m_ml_cell_p0);
+        if (m_ml_cell_p0 <= 0.0 || m_ml_cell_p0 >= 0.5) {
+            amrex::Abort("ml_cell_p0 must be in (0, 0.5).");
+        }
+        m_ml_cell_hist_total = false;
+        pp.query("ml_cell_hist_total", m_ml_cell_hist_total);
         // On restart, copy the particle number density (phi comp 1) into the
         // SPDE density field (phi comp 0) so the continuum solver (Gaussian or
         // ML) starts from particle data rather than the checkpointed solution.
@@ -1246,6 +1310,32 @@ AmrCoreAdv::ReadParameters ( amrex::Vector<int>& bc_lo, amrex::Vector<int>& bc_h
         }
 
         pp.get("diffusion_coefficient",m_d_spde);
+
+        // The cell outflow model is one-dimensional: departures through the two faces of
+        // the single non-ensemble direction, on one level.
+        if (m_flux_mode == FluxMode::ml_cell) {
+            int n_active = 0;
+            for (int idir = 0; idir < AMREX_SPACEDIM; ++idir) {
+                if (m_ensemble_dir[idir] == 0) { ++n_active; }
+            }
+            if (n_active != 1) {
+                amrex::Abort("flux_mode=ml_cell requires exactly one non-ensemble direction.");
+            }
+            if (max_level != 0) {
+                amrex::Abort("flux_mode=ml_cell requires max_level = 0.");
+            }
+        }
+
+        pp.query("plot_departures", m_plot_departures);
+        if (m_plot_departures) {
+            int n_active = 0;
+            for (int idir = 0; idir < AMREX_SPACEDIM; ++idir) {
+                if (m_ensemble_dir[idir] == 0) { ++n_active; }
+            }
+            if (n_active != 1 || max_level != 0) {
+                amrex::Abort("plot_departures requires exactly one non-ensemble direction and max_level = 0.");
+            }
+        }
     }
 
     {
@@ -1786,7 +1876,8 @@ AmrCoreAdv::timeStepNoSubcycling (Real time, int iteration)
     else {
         particleData.advance_particles(lev_for_particles, time, dt[lev_for_particles],
                                        cell_vol, phi_new[lev_for_particles],
-                                       istep[lev_for_particles]);
+                                       istep[lev_for_particles],
+                                       m_plot_departures ? &m_pdep_last : nullptr, ActiveDir());
     }
     particleData.Redistribute();
 #endif
@@ -1898,6 +1989,13 @@ AmrCoreAdv::WritePlotFile () const
         ensemble_run += edir;
     }
     if (ensemble_run) { ncomp_mf += 1;}
+    // departures of the last step (zero before the first step and right after a restart)
+    const bool plot_dep_model = m_plot_departures && m_flux_mode == FluxMode::ml_cell;
+    const bool plot_dep_ptcl = m_plot_departures && particleData.UsingParticles();
+    const int dep_comp = ncomp_mf;
+    if (plot_dep_model) { ncomp_mf += 2; }
+    const int pdep_comp = ncomp_mf;
+    if (plot_dep_ptcl) { ncomp_mf += 2; }
 
     for (int lev = 0; lev <= finest_level; ++lev) {
         mf[lev].define(grids[lev], dmap[lev], ncomp_mf, 0);
@@ -1911,12 +2009,29 @@ AmrCoreAdv::WritePlotFile () const
         if (lev == 1) {
             mf[lev].setVal(-1.0,1,1,0);
         }
+
+        if (plot_dep_model) {
+            mf[lev].setVal(0.0, dep_comp, 2, 0);
+            if (m_dep_last.ok()) { mf[lev].ParallelCopy(m_dep_last, 0, dep_comp, 2); }
+        }
+        if (plot_dep_ptcl) {
+            mf[lev].setVal(0.0, pdep_comp, 2, 0);
+            if (m_pdep_last.ok()) { mf[lev].ParallelCopy(m_pdep_last, 0, pdep_comp, 2); }
+        }
     }
 
 
     Vector<std::string> varnames = {"phi", "phi0"};
     if (ensemble_run) {
         varnames.push_back("phi1");
+    }
+    if (plot_dep_model) {
+        varnames.push_back("dep_L");
+        varnames.push_back("dep_R");
+    }
+    if (plot_dep_ptcl) {
+        varnames.push_back("pdep_L");
+        varnames.push_back("pdep_R");
     }
 
     amrex::Print() << "Writing plotfile " << plotfilename << "\n";
@@ -2067,7 +2182,7 @@ AmrCoreAdv::WriteCheckpointFile () const
        }
        HeaderFile << "\n";
 
-       if (m_flux_mode == FluxMode::ml && m_ml_history_len > 0) {
+       if (UsesMLModel() && m_ml_history_len > 0) {
            HeaderFile << "ml_history_len " << m_ml_history_len << "\n";
            HeaderFile << "ml_history_ngrow " << m_ml_history_ngrow << "\n";
            HeaderFile << "ml_hist_count ";
@@ -2075,6 +2190,10 @@ AmrCoreAdv::WriteCheckpointFile () const
                HeaderFile << m_ml_hist_count[lev] << " ";
            }
            HeaderFile << "\n";
+           // Only ml_cell writes this line, so face-model (ml) checkpoints keep their format.
+           if (m_flux_mode == FluxMode::ml_cell) {
+               HeaderFile << "ml_hist_mode ml_cell\n";
+           }
        }
 
        // write the BoxArray at each level
@@ -2088,14 +2207,20 @@ AmrCoreAdv::WriteCheckpointFile () const
    for (int lev = 0; lev <= finest_level; ++lev) {
        VisMF::Write(phi_new[lev],
                     amrex::MultiFabFileFullPrefix(lev, checkpointname, "Level_", "phi"));
-       if (m_flux_mode == FluxMode::ml && m_ml_history_len > 0) {
+       if (UsesMLModel() && m_ml_history_len > 0) {
            VisMF::Write(*m_phi_hist[lev],
                         amrex::MultiFabFileFullPrefix(lev, checkpointname, "Level_", "phi_hist"));
+       }
+       if (m_flux_mode == FluxMode::ml && m_ml_history_len > 0) {
            const char* flux_names[] = {"flux_hist_x", "flux_hist_y", "flux_hist_z"};
            for (int d = 0; d < AMREX_SPACEDIM; ++d) {
                VisMF::Write(*m_flux_hist[lev][d],
                             amrex::MultiFabFileFullPrefix(lev, checkpointname, "Level_", flux_names[d]));
            }
+       }
+       if (m_flux_mode == FluxMode::ml_cell && m_ml_history_len > 0) {
+           VisMF::Write(*m_dep_hist[lev],
+                        amrex::MultiFabFileFullPrefix(lev, checkpointname, "Level_", "dep_hist"));
        }
    }
 
@@ -2172,6 +2297,7 @@ AmrCoreAdv::ReadCheckpointFile ()
     int header_ml_history_ngrow = m_ml_history_ngrow;
     Vector<int> header_ml_hist_count;
     bool has_ml_header = false;
+    bool header_ml_cell = false;
     std::streampos pos = is.tellg();
     std::string peek;
     std::getline(is, peek);
@@ -2216,25 +2342,44 @@ AmrCoreAdv::ReadCheckpointFile ()
                 }
             }
         }
+
+        // Optional history mode (written by ml_cell only; absent means the face model, ml).
+        std::streampos pos_mode = is.tellg();
+        std::getline(is, line);
+        if (line.rfind("ml_hist_mode", 0) == 0) {
+            std::istringstream lis(line);
+            std::string key, mode;
+            lis >> key >> mode;
+            header_ml_cell = (mode == "ml_cell");
+        } else {
+            is.seekg(pos_mode);
+        }
     } else {
         is.seekg(pos);
     }
 
-    if (m_flux_mode == FluxMode::ml && has_ml_header) {
+    // The face (ml) and cell (ml_cell) models keep different histories.
+    if (has_ml_header && UsesMLModel() &&
+        header_ml_cell != (m_flux_mode == FluxMode::ml_cell)) {
+        amrex::Abort("Restart checkpoint was written with a different ML flux mode "
+                     "(ml vs ml_cell); their histories are not compatible.");
+    }
+
+    if (UsesMLModel() && has_ml_header) {
         m_ml_history_len = header_ml_history_len;
         m_ml_history_ngrow = header_ml_history_ngrow;
         if (m_ml_history_len < 0) {
-            amrex::Abort("Restart checkpoint has invalid ml_history_len for flux_mode=ml.");
+            amrex::Abort("Restart checkpoint has invalid ml_history_len for flux_mode=ml or ml_cell.");
         }
         if (m_ml_history_ngrow < 1) {
-            amrex::Abort("Restart checkpoint has invalid ml_history_ngrow for flux_mode=ml.");
+            amrex::Abort("Restart checkpoint has invalid ml_history_ngrow for flux_mode=ml or ml_cell.");
         }
         for (int lev = 0; lev <= finest_level; ++lev) {
             if (lev < header_ml_hist_count.size()) {
                 m_ml_hist_count[lev] = header_ml_hist_count[lev];
             }
         }
-    } else if (m_flux_mode == FluxMode::ml && !has_ml_header) {
+    } else if (UsesMLModel() && !has_ml_header) {
         for (int lev = 0; lev <= finest_level; ++lev) {
             m_ml_hist_count[lev] = 0;
         }
@@ -2281,6 +2426,12 @@ AmrCoreAdv::ReadCheckpointFile ()
                 m_flux_hist[lev][d]->setVal(amrex::Real(0.0));
             }
         }
+        if (m_flux_mode == FluxMode::ml_cell && m_ml_history_len > 0) {
+            m_phi_hist[lev] = std::make_unique<MultiFab>(grids[lev], dmap[lev], m_ml_history_len, m_ml_history_ngrow);
+            m_phi_hist[lev]->setVal(amrex::Real(0.0));
+            m_dep_hist[lev] = std::make_unique<MultiFab>(grids[lev], dmap[lev], 2*m_ml_history_len, m_ml_history_ngrow);
+            m_dep_hist[lev]->setVal(amrex::Real(0.0));
+        }
     }
 
     // read in the MultiFab data
@@ -2294,7 +2445,7 @@ AmrCoreAdv::ReadCheckpointFile ()
         // if restarting from an ML checkpoint: phi_hist and flux_hist are
         // already populated, so overriding comp 0 here would be inconsistent.
         if (m_ml_init_from_particle_ic) {
-            if (m_flux_mode == FluxMode::ml && has_ml_header) {
+            if (UsesMLModel() && has_ml_header) {
                 amrex::Abort("ml_init_from_particle_ic is only valid when restarting "
                              "from a non-ML checkpoint. The restart file already "
                              "contains ML history data.");
@@ -2314,6 +2465,15 @@ AmrCoreAdv::ReadCheckpointFile ()
                 VisMF::Read(*m_flux_hist[lev][d],
                             amrex::MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", flux_names[d]));
             }
+        }
+        if (m_flux_mode == FluxMode::ml_cell && m_ml_history_len > 0 && has_ml_header) {
+            VisMF::Read(*m_phi_hist[lev],
+                        amrex::MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "phi_hist"));
+            VisMF::Read(*m_dep_hist[lev],
+                        amrex::MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "dep_hist"));
+            // ghost cells carry the neighbours' departures (arrivals)
+            m_phi_hist[lev]->FillBoundary(Geom(lev).periodicity());
+            m_dep_hist[lev]->FillBoundary(Geom(lev).periodicity());
         }
     }
 

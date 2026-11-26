@@ -475,3 +475,38 @@ StochasticPC::AdvectWithRandomWalk (int lev, Real dt, Real time,
         }); // np
     } // pti
 }
+
+void
+StochasticPC::ReflectAtWalls (int lev, GpuArray<int,AMREX_SPACEDIM> const& wall_lo,
+                              GpuArray<int,AMREX_SPACEDIM> const& wall_hi)
+{
+    BL_PROFILE("StochasticPC::ReflectAtWalls");
+    const auto p_lo = Geom(lev).ProbLoArray();
+    const auto p_hi = Geom(lev).ProbHiArray();
+    const auto is_periodic = Geom(lev).isPeriodicArray();
+
+    bool any_wall = false;
+    for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+        any_wall = any_wall || (!is_periodic[d] && (wall_lo[d] != 0 || wall_hi[d] != 0));
+    }
+    if (!any_wall) { return; }
+
+    for(ParIterType pti(*this, lev); pti.isValid(); ++pti)
+    {
+        auto& ptile = ParticlesAt(lev, pti);
+        auto& aos  = ptile.GetArrayOfStructs();
+        const int np = aos.numParticles();
+        auto *pstruct = aos().data();
+
+        amrex::ParallelFor(np, [=] AMREX_GPU_DEVICE (int i) noexcept
+        {
+            ParticleType& p = pstruct[i];
+            for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+                if (!is_periodic[d]) {
+                    p.pos(d) = static_cast<ParticleReal>(
+                        ReflectAtWallFaces(p.pos(d), p_lo[d], p_hi[d], wall_lo[d] != 0, wall_hi[d] != 0));
+                }
+            }
+        });
+    }
+}

@@ -65,14 +65,56 @@ AmrCoreAdv::AdvancePhiAtLevel (int lev, Real time, Real dt_lev, int /*iteration*
         }
     }
 
+    MultiFab dep_hist_new;
+    Real ml_cell_limited_frac = Real(0.);
+    if (m_flux_mode == FluxMode::ml_cell) {
+        ml_ctx.mode = FluxMode::ml_cell;
+        ml_ctx.history_len = m_ml_history_len;
+        ml_ctx.history_ngrow = m_ml_history_ngrow;
+        ml_ctx.hist_count = m_ml_hist_count[lev];
+        ml_ctx.flow_steps = m_ml_flow_steps;
+        ml_ctx.ml_input_scale = m_ml_input_scale;
+        ml_ctx.quantize_ml_output = m_quantize_ml_output;
+        ml_ctx.module = m_ml_module.get();
+        ml_ctx.use_cuda = m_ml_use_cuda;
+        ml_ctx.chart = MakeCellFlowChart(m_ml_cell_p0);
+        ml_ctx.hist_total = m_ml_cell_hist_total;
+        if (m_ml_history_len > 0) {
+            if (!m_phi_hist[lev] || !m_dep_hist[lev]) {
+                amrex::Abort("ML cell flux mode requires count and departure history buffers.");
+            }
+            m_phi_hist[lev]->FillBoundary(Geom(lev).periodicity());
+            m_dep_hist[lev]->FillBoundary(Geom(lev).periodicity());
+            ml_ctx.phi_hist = m_phi_hist[lev].get();
+            ml_ctx.dep_hist = m_dep_hist[lev].get();
+        }
+        dep_hist_new.define(grids[lev], dmap[lev], 2, 0);
+        ml_ctx.dep_hist_new = &dep_hist_new;
+        ml_ctx.limited_frac = &ml_cell_limited_frac;
+        if (m_plot_departures) {
+            if (!m_dep_last.ok() || m_dep_last.boxArray() != grids[lev] || m_dep_last.DistributionMap() != dmap[lev]) {
+                m_dep_last.define(grids[lev], dmap[lev], 2, 0);
+            }
+            ml_ctx.dep_total = &m_dep_last;
+        }
+    }
+
     advance_phi(phi_old[lev], phi_new[lev], fluxes, stochFluxes, dt_lev,
             time, npts_scale, geom[lev], bcs,
             m_ensemble_dir, m_external_potential,
-            m_d_spde, (m_flux_mode == FluxMode::ml) ? &ml_ctx : nullptr);
+            m_d_spde, UsesMLModel() ? &ml_ctx : nullptr);
 
     CaptureSPDEFaceFluxProfile(lev, fluxes);
 
-    if (m_flux_mode == FluxMode::ml) {
+    if (m_flux_mode == FluxMode::ml_cell) {
+        // departures first: UpdateMLPhiHistory advances the history count
+        UpdateMLCellDepHistory(lev, dep_hist_new);
+        if (ml_cell_limited_frac > Real(0.)) {
+            amrex::Print() << "ml_cell: limiter active in a fraction " << ml_cell_limited_frac
+                           << " of the cells at time " << time << "\n";
+        }
+    }
+    if (UsesMLModel()) {
         UpdateMLPhiHistory(lev);
     }
 

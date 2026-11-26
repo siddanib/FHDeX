@@ -13,6 +13,7 @@
 #include <AMReX_GpuContainers.H>
 #include <AMReX_Math.H>
 #include <AMReX_ParallelDescriptor.H>
+#include <AMReX_BCRec.H>
 
 #include <StochasticPC.H>
 
@@ -352,6 +353,135 @@ struct ParticleData {
         return use_particles != 0;
     }
 
+    // Faces flagged as walls (first-order extrapolation, zero flux) reflect the particles; the other non-periodic
+    // faces (ext_dir, empty reservoir) absorb them
+    void SetWallBoundaries (amrex::BCRec const& bc)
+    {
+        for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+            m_wall_lo[d] = (bc.lo(d) == amrex::BCType::foextrap) ? 1 : 0;
+            m_wall_hi[d] = (bc.hi(d) == amrex::BCType::foextrap) ? 1 : 0;
+        }
+    }
+
+    // Cells a particle leaves along one direction on its way from cell iold (position xold) to the unreflected
+    // position xnew: leg 1 from a1 towards b1 (b1 excluded), then leg 2 from a2 towards b2 after a reflection at a
+    // wall face. As in the image wall of the cell model, the departure through the wall face is counted and comes
+    // back into the edge cell. A periodic move is unwrapped; leaving through a non-wall face of a non-periodic
+    // domain ends the path one cell outside.
+    struct DeparturePath { int a1, b1, a2, b2; };
+
+    AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+    static DeparturePath DeparturePathOf (int iold, amrex::Real xold, amrex::Real xnew, amrex::Real problo,
+                                          amrex::Real probhi, amrex::Real dxi, bool periodic, bool wall_lo,
+                                          bool wall_hi, int dom_lo, int dom_hi) noexcept
+    {
+        amrex::Real x = xnew;
+        if (periodic) {
+            const amrex::Real len = probhi - problo;
+            const amrex::Real disp = xnew - xold;
+            if (disp > amrex::Real(0.5)*len) {
+                x -= len;
+            } else if (disp < -amrex::Real(0.5)*len) {
+                x += len;
+            }
+        }
+        auto index = [=] (amrex::Real y) noexcept
+        {
+            const int i = static_cast<int>(amrex::Math::floor((y - problo)*dxi)) + dom_lo;
+            return periodic ? i : amrex::max(dom_lo-1, amrex::min(dom_hi+1, i));
+        };
+        if (!periodic && wall_lo && x < problo) {
+            return {iold, dom_lo-1, dom_lo, index(ReflectAtWallFaces(x, problo, probhi, wall_lo, wall_hi))};
+        }
+        if (!periodic && wall_hi && x > probhi) {
+            return {iold, dom_hi+1, dom_hi, index(ReflectAtWallFaces(x, problo, probhi, wall_lo, wall_hi))};
+        }
+        const int inew = index(x);
+        return {iold, inew, inew, inew};
+    }
+
+    // Departures of this step from each cell along direction adir: pdep comp 0 = particles that left the cell
+    // through its low face, comp 1 = through its high face, counted along the path of DeparturePathOf. A hop over
+    // several cells (a large drift from an external potential) gives a departure from each cell passed, so the
+    // face flux D_R(i-1) - D_L(i) is the signed number of crossings. Call after AdvectWithRandomWalk and before
+    // ReflectAtWalls and Redistribute; pdep is (re)defined on the particle grids of lev.
+    void AccumulateParticleDepartures (int lev, int adir, amrex::MultiFab& pdep)
+    {
+        if (!stochastic_particles) {
+            return;
+        }
+        const amrex::BoxArray& pba = stochastic_particles->ParticleBoxArray(lev);
+        const amrex::DistributionMapping& pdm = stochastic_particles->ParticleDistributionMap(lev);
+        if (pdep.nComp() != 2 || pdep.boxArray() != pba || pdep.DistributionMap() != pdm) {
+            pdep.define(pba, pdm, 2, 0);
+        }
+
+        const amrex::Geometry& geom = stochastic_particles->Geom(lev);
+        const auto problo = geom.ProbLoArray();
+        const auto probhi = geom.ProbHiArray();
+        const auto dxi = geom.InvCellSizeArray();
+        const amrex::Box domain = geom.Domain();
+        const bool periodic = geom.isPeriodic(adir);
+        const bool wall_lo = m_wall_lo[adir] != 0;
+        const bool wall_hi = m_wall_hi[adir] != 0;
+        const int old_idx = RealIdx::xold + adir;
+        const int dom_lo = domain.smallEnd(adir);
+        const int dom_hi = domain.bigEnd(adir);
+
+        // farthest cell from the origin on any path sets the ghost width of the accumulator
+        amrex::Gpu::DeviceScalar<int> hop_d(0);
+        int* hop_ptr = hop_d.dataPtr();
+        for (typename StochasticPC::ParIterType pti(*stochastic_particles, lev); pti.isValid(); ++pti) {
+            auto* pstruct = stochastic_particles->ParticlesAt(lev, pti).GetArrayOfStructs()().data();
+            const int np = pti.numParticles();
+            amrex::ParallelFor(np, [=] AMREX_GPU_DEVICE (int i) noexcept
+            {
+                auto const& p = pstruct[i];
+                const int iold = getOldCell(p, problo, dxi, domain)[adir];
+                const DeparturePath path = DeparturePathOf(iold, p.rdata(old_idx), p.pos(adir), problo[adir],
+                                                           probhi[adir], dxi[adir], periodic, wall_lo, wall_hi,
+                                                           dom_lo, dom_hi);
+                const int hop = amrex::max(amrex::Math::abs(path.b1 - iold),
+                                           amrex::max(amrex::Math::abs(path.a2 - iold),
+                                                      amrex::Math::abs(path.b2 - iold)));
+                amrex::Gpu::Atomic::Max(hop_ptr, hop);
+            });
+        }
+        int max_hop = hop_d.dataValue();
+        amrex::ParallelDescriptor::ReduceIntMax(max_hop);
+        amrex::IntVect ng(0);
+        ng[adir] = amrex::min(max_hop, domain.length(adir));
+
+        amrex::MultiFab acc(pba, pdm, 2, ng);
+        acc.setVal(amrex::Real(0.0));
+        for (typename StochasticPC::ParIterType pti(*stochastic_particles, lev); pti.isValid(); ++pti) {
+            auto* pstruct = stochastic_particles->ParticlesAt(lev, pti).GetArrayOfStructs()().data();
+            const int np = pti.numParticles();
+            auto const& dep = acc.array(pti);
+
+            amrex::ParallelFor(np, [=] AMREX_GPU_DEVICE (int i) noexcept
+            {
+                auto const& p = pstruct[i];
+                amrex::IntVect iv = getOldCell(p, problo, dxi, domain);
+                const DeparturePath path = DeparturePathOf(iv[adir], p.rdata(old_idx), p.pos(adir), problo[adir],
+                                                           probhi[adir], dxi[adir], periodic, wall_lo, wall_hi,
+                                                           dom_lo, dom_hi);
+                for (int leg = 0; leg < 2; ++leg) {
+                    const int a = (leg == 0) ? path.a1 : path.a2;
+                    const int b = (leg == 0) ? path.b1 : path.b2;
+                    const int step = (b < a) ? -1 : 1;
+                    const int comp = (b < a) ? 0 : 1;
+                    for (int c = a; c != b; c += step) {
+                        iv[adir] = c;
+                        amrex::Gpu::Atomic::AddNoRet(&dep(iv, comp), amrex::Real(1.0));
+                    }
+                }
+            });
+        }
+        acc.SumBoundary(geom.periodicity());
+        amrex::MultiFab::Copy(pdep, acc, 0, 0, 2, 0);
+    }
+
     [[nodiscard]] amrex::Vector<amrex::Real> const& GetFaceFluxDiagnosticsProfile() const
     {
         return m_particle_face_flux_profile;
@@ -394,6 +524,7 @@ struct ParticleData {
             BeginFaceFluxDiagnostics(lev, dt_lev);
             stochastic_particles->AdvectWithRandomWalk(lev, dt_lev, time,
                                         m_external_potential, m_ensemble_dir);
+            stochastic_particles->ReflectAtWalls(lev, m_wall_lo, m_wall_hi);
             EndFaceFluxDiagnostics(lev, dt_lev);
 
             // **********************************************************************
@@ -466,7 +597,8 @@ struct ParticleData {
     }
 
     void advance_particles(int lev, amrex::Real time, amrex::Real dt_lev, amrex::Real cell_vol,
-                           amrex::MultiFab& phi_crse_new, int a_istep)
+                           amrex::MultiFab& phi_crse_new, int a_istep,
+                           amrex::MultiFab* pdep = nullptr, int pdep_dir = 0)
     {
         // The component of phi_crse_new that will be modified based on Particles
         const int comp_id = 1;
@@ -507,6 +639,10 @@ struct ParticleData {
             BeginFaceFluxDiagnostics(lev, dt_lev);
             stochastic_particles->AdvectWithRandomWalk(lev, dt_lev, time,
                                         m_external_potential, m_ensemble_dir);
+            if (pdep != nullptr) {
+                AccumulateParticleDepartures(lev, pdep_dir, *pdep);
+            }
+            stochastic_particles->ReflectAtWalls(lev, m_wall_lo, m_wall_hi);
             EndFaceFluxDiagnostics(lev, dt_lev);
             // **********************************************************************
             // Put particles on the correct levels and in the right boxes
@@ -552,5 +688,7 @@ struct ParticleData {
     amrex::Real m_factor = amrex::Real(0.9);
     FaceFluxDiagnosticsConfig m_face_flux_diag;
     amrex::Vector<amrex::Real> m_particle_face_flux_profile;
+    amrex::GpuArray<int, AMREX_SPACEDIM> m_wall_lo{AMREX_D_DECL(0, 0, 0)};
+    amrex::GpuArray<int, AMREX_SPACEDIM> m_wall_hi{AMREX_D_DECL(0, 0, 0)};
 };
 #endif

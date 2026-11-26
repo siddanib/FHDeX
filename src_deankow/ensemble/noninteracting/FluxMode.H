@@ -5,7 +5,8 @@
 
 AMREX_ENUM(FluxMode,
     gaussian,
-    ml
+    ml,
+    ml_cell
 );
 
 #endif

@@ -94,6 +94,10 @@ public:
                                ExternalPotential const& external_potential,
                                amrex::Vector<int>& a_ensemble_dir);
 
+    // mirror the particles that crossed a wall face of a non-periodic direction back into the domain
+    void ReflectAtWalls (int lev, amrex::GpuArray<int,AMREX_SPACEDIM> const& wall_lo,
+                         amrex::GpuArray<int,AMREX_SPACEDIM> const& wall_hi);
+
     void RemoveParticlesNotInBA (const amrex::BoxArray& ba_to_keep,
                                  const int lev = 1);
     void RefluxCrseToFine (const amrex::BoxArray& ba_to_keep, amrex::MultiFab& phi_for_reflux);
@@ -105,6 +109,16 @@ protected:
     // rounding. Useful when phi*cell_vol is already an integer (e.g. piecewise_x).
     bool m_stochastic_particle_init = true;
 };
+
+// Mirror a coordinate at the wall faces of [lo, hi], once at each side (a move longer than the domain is not
+// folded back completely)
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+amrex::Real ReflectAtWallFaces (amrex::Real x, amrex::Real lo, amrex::Real hi, bool wall_lo, bool wall_hi) noexcept
+{
+    if (wall_lo && x < lo) { x = amrex::Real(2.0)*lo - x; }
+    if (wall_hi && x > hi) { x = amrex::Real(2.0)*hi - x; }
+    return x;
+}
 
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
 amrex::IntVect getNewCell (StochasticPC::ParticleType const& p,

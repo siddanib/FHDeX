@@ -145,6 +145,7 @@ private:
     void InitMLHistoryLevel (int lev, const amrex::BoxArray& ba,
                              const amrex::DistributionMapping& dm);
     void UpdateMLPhiHistory (int lev);
+    void UpdateMLCellDepHistory (int lev, const amrex::MultiFab& dep_new);
     void ValidateInitializationParameters () const;
     void InitDiagnostics ();
     void ValidateDiagnosticsMode () const;
@@ -232,10 +233,36 @@ private:
     bool m_quantize_ml_output = false;
     bool m_ml_init_from_particle_ic = false;
     bool m_ml_use_cuda = false;
+    // flux_mode = ml_cell: free one-step crossing probability per particle and face (fixed chart centre)
+    amrex::Real m_ml_cell_p0 = amrex::Real(0.0691);
+    // flux_mode = ml_cell with an external potential: history crossings are the diffusive part only (false,
+    // as in training) or the total diffusion + drift crossings (true)
+    bool m_ml_cell_hist_total = false;
     std::unique_ptr<torch::jit::script::Module> m_ml_module;
     amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_phi_hist;
     amrex::Vector<amrex::Array<std::unique_ptr<amrex::MultiFab>, AMREX_SPACEDIM>> m_flux_hist;
+    // flux_mode = ml_cell: past departures of each cell through its left / right face in the
+    // non-ensemble direction, in particles; component 2*h + side (side 0 = left, 1 = right),
+    // oldest first like m_phi_hist; ghost cells give the arrivals from the neighbours
+    amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_dep_hist;
     amrex::Vector<int> m_ml_hist_count;
+    // flux_mode = ml (face model) or ml_cell (cell outflow model): a TorchScript model and history buffers
+    bool UsesMLModel () const {
+        return m_flux_mode == FluxMode::ml || m_flux_mode == FluxMode::ml_cell;
+    }
+
+    // plot_departures: the plotfiles also hold the departures of the last step from each cell through its low /
+    // high face along the single non-ensemble direction, for the particles (pdep_L, pdep_R) and, with
+    // flux_mode = ml_cell, for the cell model (dep_L, dep_R: totals after drift, limiter and rounding)
+    bool m_plot_departures = false;
+    amrex::MultiFab m_dep_last;
+    amrex::MultiFab m_pdep_last;
+    int ActiveDir () const {
+        for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+            if (m_ensemble_dir[d] == 0) { return d; }
+        }
+        return 0;
+    }
 
     // maximum number of steps and stop time
     int max_step = std::numeric_limits<int>::max();
