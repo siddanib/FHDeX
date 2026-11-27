@@ -111,12 +111,14 @@ protected:
 };
 
 // Mirror a coordinate at the wall faces of [lo, hi], once at each side (a move longer than the domain is not
-// folded back completely)
+// folded back completely). In particle precision: amrex::Real may be float (PRECISION=FLOAT) while particle
+// positions are double, and rounding a position to float can move it into the neighbouring cell.
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
-amrex::Real ReflectAtWallFaces (amrex::Real x, amrex::Real lo, amrex::Real hi, bool wall_lo, bool wall_hi) noexcept
+amrex::ParticleReal ReflectAtWallFaces (amrex::ParticleReal x, amrex::ParticleReal lo, amrex::ParticleReal hi,
+                                        bool wall_lo, bool wall_hi) noexcept
 {
-    if (wall_lo && x < lo) { x = amrex::Real(2.0)*lo - x; }
-    if (wall_hi && x > hi) { x = amrex::Real(2.0)*hi - x; }
+    if (wall_lo && x < lo) { x = amrex::ParticleReal(2.0)*lo - x; }
+    if (wall_hi && x > hi) { x = amrex::ParticleReal(2.0)*hi - x; }
     return x;
 }
 

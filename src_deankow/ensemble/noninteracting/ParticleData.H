@@ -368,32 +368,40 @@ struct ParticleData {
     // wall face. As in the image wall of the cell model, the departure through the wall face is counted and comes
     // back into the edge cell. A periodic move is unwrapped; leaving through a non-wall face of a non-periodic
     // domain ends the path one cell outside.
+    // All position arithmetic is in particle precision (amrex::ParticleReal) with the same cell index as AMReX's
+    // binning (getParticleCell: floor((x - plo)*dxi)); with PRECISION=FLOAT, rounding the double position to float
+    // put particles just below a face into the upper cell and lost their departure. A periodic move is unwrapped
+    // on the index (cell of the wrapped position -/+ ncell), not on the position, so it is exact as well.
     struct DeparturePath { int a1, b1, a2, b2; };
 
     AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
-    static DeparturePath DeparturePathOf (int iold, amrex::Real xold, amrex::Real xnew, amrex::Real problo,
-                                          amrex::Real probhi, amrex::Real dxi, bool periodic, bool wall_lo,
+    static DeparturePath DeparturePathOf (int iold, amrex::ParticleReal xold, amrex::ParticleReal xnew,
+                                          amrex::ParticleReal problo, amrex::ParticleReal probhi,
+                                          amrex::ParticleReal dxi, bool periodic, bool wall_lo,
                                           bool wall_hi, int dom_lo, int dom_hi) noexcept
     {
-        amrex::Real x = xnew;
-        if (periodic) {
-            const amrex::Real len = probhi - problo;
-            const amrex::Real disp = xnew - xold;
-            if (disp > amrex::Real(0.5)*len) {
-                x -= len;
-            } else if (disp < -amrex::Real(0.5)*len) {
-                x += len;
-            }
-        }
-        auto index = [=] (amrex::Real y) noexcept
+        auto index = [=] (amrex::ParticleReal y) noexcept
         {
             const int i = static_cast<int>(amrex::Math::floor((y - problo)*dxi)) + dom_lo;
             return periodic ? i : amrex::max(dom_lo-1, amrex::min(dom_hi+1, i));
         };
-        if (!periodic && wall_lo && x < problo) {
+        if (periodic) {
+            const amrex::ParticleReal len = probhi - problo;
+            const amrex::ParticleReal disp = xnew - xold;
+            const int ncell = dom_hi - dom_lo + 1;
+            int inew = index(xnew);
+            if (disp > amrex::ParticleReal(0.5)*len) {
+                inew -= ncell;
+            } else if (disp < -amrex::ParticleReal(0.5)*len) {
+                inew += ncell;
+            }
+            return {iold, inew, inew, inew};
+        }
+        const amrex::ParticleReal x = xnew;
+        if (wall_lo && x < problo) {
             return {iold, dom_lo-1, dom_lo, index(ReflectAtWallFaces(x, problo, probhi, wall_lo, wall_hi))};
         }
-        if (!periodic && wall_hi && x > probhi) {
+        if (wall_hi && x > probhi) {
             return {iold, dom_hi+1, dom_hi, index(ReflectAtWallFaces(x, problo, probhi, wall_lo, wall_hi))};
         }
         const int inew = index(x);

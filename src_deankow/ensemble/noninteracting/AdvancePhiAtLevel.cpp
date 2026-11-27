@@ -7,8 +7,9 @@ using namespace amrex;
 // plot_departures: store the net face fluxes of this step as two cell-centred components,
 // 0 = flux through the low face, 1 = flux through the high face of the cell (active direction),
 // in particles crossing in the +direction during the step. After advance_phi every flux mode leaves
-// fluxes[adir] = -(that number): Gaussian/ml fluxes are rescaled by dt*area at the end of advance_phi,
-// quantized and ml_cell fluxes are particle counts already (update_phi(_quantized): phi_new = phi_old + (F_hi - F_lo)/vol).
+// fluxes[adir] = -(that number): unquantized fluxes (gaussian, ml, and ml_cell, which writes -J/(dt*area))
+// are rescaled by dt*area at the end of advance_phi; quantized fluxes are particle counts already
+// (update_phi_quantized: phi_new = phi_old + (F_hi - F_lo)/vol).
 void
 AmrCoreAdv::CaptureSPDEFaceFluxes (int lev, Array<MultiFab, AMREX_SPACEDIM> const& fluxes)
 {
