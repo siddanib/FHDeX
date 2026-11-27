@@ -12,9 +12,6 @@
 #include "rng_functions.H"
 #include <limits>
 #include <torch/script.h>
-#ifdef AMREX_USE_CUDA
-#include <torch/cuda.h>
-#endif
 #include <type_traits>
 
 namespace {
@@ -533,7 +530,9 @@ void FillMLCellDepartures (int adir, amrex::Real dvol,
         }
         x_t = x_t.contiguous();
 #ifdef AMREX_USE_CUDA
-        if (use_cuda) { torch::cuda::synchronize(); }   // torch and AMReX use different streams
+        // torch and AMReX use different streams: wait for all device work (same as torch::cuda::synchronize,
+        // without torch/cuda.h, which the LibTorch 2.11 install used here does not ship)
+        if (use_cuda) { AMREX_CUDA_SAFE_CALL(cudaDeviceSynchronize()); }
 #endif
 
         // departures from the chart, times the round-rule factor
