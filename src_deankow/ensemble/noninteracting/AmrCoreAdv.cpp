@@ -1996,6 +1996,10 @@ AmrCoreAdv::WritePlotFile () const
     if (plot_dep_model) { ncomp_mf += 2; }
     const int pdep_comp = ncomp_mf;
     if (plot_dep_ptcl) { ncomp_mf += 2; }
+    // SPDE (DK or ML) net face fluxes of the last step, any flux mode
+    const bool plot_flux = m_plot_departures;
+    const int flux_comp = ncomp_mf;
+    if (plot_flux) { ncomp_mf += 2; }
 
     for (int lev = 0; lev <= finest_level; ++lev) {
         mf[lev].define(grids[lev], dmap[lev], ncomp_mf, 0);
@@ -2018,6 +2022,10 @@ AmrCoreAdv::WritePlotFile () const
             mf[lev].setVal(0.0, pdep_comp, 2, 0);
             if (m_pdep_last.ok()) { mf[lev].ParallelCopy(m_pdep_last, 0, pdep_comp, 2); }
         }
+        if (plot_flux) {
+            mf[lev].setVal(0.0, flux_comp, 2, 0);
+            if (m_flux_last.ok()) { mf[lev].ParallelCopy(m_flux_last, 0, flux_comp, 2); }
+        }
     }
 
 
@@ -2032,6 +2040,10 @@ AmrCoreAdv::WritePlotFile () const
     if (plot_dep_ptcl) {
         varnames.push_back("pdep_L");
         varnames.push_back("pdep_R");
+    }
+    if (plot_flux) {
+        varnames.push_back("flux_L");
+        varnames.push_back("flux_R");
     }
 
     amrex::Print() << "Writing plotfile " << plotfilename << "\n";

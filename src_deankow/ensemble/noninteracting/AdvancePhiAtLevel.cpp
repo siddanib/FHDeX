@@ -4,6 +4,34 @@
 
 using namespace amrex;
 
+// plot_departures: store the net face fluxes of this step as two cell-centred components,
+// 0 = flux through the low face, 1 = flux through the high face of the cell (active direction),
+// in particles crossing in the +direction during the step. After advance_phi every flux mode leaves
+// fluxes[adir] = -(that number): Gaussian/ml fluxes are rescaled by dt*area at the end of advance_phi,
+// quantized and ml_cell fluxes are particle counts already (update_phi(_quantized): phi_new = phi_old + (F_hi - F_lo)/vol).
+void
+AmrCoreAdv::CaptureSPDEFaceFluxes (int lev, Array<MultiFab, AMREX_SPACEDIM> const& fluxes)
+{
+    if (!m_flux_last.ok() || m_flux_last.boxArray() != grids[lev] || m_flux_last.DistributionMap() != dmap[lev]) {
+        m_flux_last.define(grids[lev], dmap[lev], 2, 0);
+    }
+    const int adir = ActiveDir();
+    const int di = (adir == 0) ? 1 : 0;
+    const int dj = (adir == 1) ? 1 : 0;
+    const int dk = (adir == 2) ? 1 : 0;
+    for (MFIter mfi(m_flux_last); mfi.isValid(); ++mfi)
+    {
+        const Box& bx = mfi.validbox();
+        auto const& F = fluxes[adir].const_array(mfi);   // nodal in adir: both faces of every valid cell
+        auto const& out = m_flux_last.array(mfi);
+        amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+        {
+            out(i,j,k,0) = -F(i,j,k,0);
+            out(i,j,k,1) = -F(i+di,j+dj,k+dk,0);
+        });
+    }
+}
+
 // Advance a single level for a single time step, updates flux registers
 void
 AmrCoreAdv::AdvancePhiAtLevel (int lev, Real time, Real dt_lev, int /*iteration*/, int /*ncycle*/)
@@ -105,6 +133,9 @@ AmrCoreAdv::AdvancePhiAtLevel (int lev, Real time, Real dt_lev, int /*iteration*
             m_d_spde, UsesMLModel() ? &ml_ctx : nullptr);
 
     CaptureSPDEFaceFluxProfile(lev, fluxes);
+    if (m_plot_departures) {
+        CaptureSPDEFaceFluxes(lev, fluxes);
+    }
 
     if (m_flux_mode == FluxMode::ml_cell) {
         // departures first: UpdateMLPhiHistory advances the history count

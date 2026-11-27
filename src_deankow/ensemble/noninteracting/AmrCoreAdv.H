@@ -153,6 +153,8 @@ private:
 public:
     void InitializeExternalPotentialXLevel0 (amrex::MultiFab& phi, amrex::Real time);
     void CaptureSPDEFaceFluxProfile (int lev, amrex::Array<amrex::MultiFab, AMREX_SPACEDIM> const& fluxes);
+    // public: it launches a device lambda (not allowed in private member functions)
+    void CaptureSPDEFaceFluxes (int lev, amrex::Array<amrex::MultiFab, AMREX_SPACEDIM> const& fluxes);
     void ComputeReducedDensities (int lev);
 private:
     void WriteStepDiagnostics (int lev, amrex::Real time);
@@ -253,10 +255,14 @@ private:
 
     // plot_departures: the plotfiles also hold the departures of the last step from each cell through its low /
     // high face along the single non-ensemble direction, for the particles (pdep_L, pdep_R) and, with
-    // flux_mode = ml_cell, for the cell model (dep_L, dep_R: totals after drift, limiter and rounding)
+    // flux_mode = ml_cell, for the cell model (dep_L, dep_R: totals after drift, limiter and rounding).
+    // In every flux mode they also hold the SPDE solver's (DK or ML) net face fluxes of the last step,
+    // flux_L / flux_R = net number of particles crossing the cell's low / high face in the +direction
+    // (redundant on interior faces: flux_R(i) = flux_L(i+1); N_new - N_old = flux_L - flux_R)
     bool m_plot_departures = false;
     amrex::MultiFab m_dep_last;
     amrex::MultiFab m_pdep_last;
+    amrex::MultiFab m_flux_last;
     int ActiveDir () const {
         for (int d = 0; d < AMREX_SPACEDIM; ++d) {
             if (m_ensemble_dir[d] == 0) { return d; }
