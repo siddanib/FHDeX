@@ -7,6 +7,31 @@
 
 using namespace amrex;
 
+namespace {
+// Position, in particle precision, of a particle at fraction r of cell ic, guaranteed to be assigned to cell ic by AMReX.
+// amrex::getParticleCell bins with floor((p.pos - plo)*dxi), evaluated in ParticleReal (double here even with
+// PRECISION=FLOAT; plo and dxi are amrex::Real arrays promoted to ParticleReal). The position is therefore built in
+// ParticleReal from the same plo and dxi. A position built in amrex::Real as plo + (i + r)*dx can miss the cell
+// boundary that binning sees by about one float ULP: a particle drawn at the low face of cell i+1 was then binned into
+// cell i, so the initial count was not the requested one. In ParticleReal the remaining error is a few ULPs of
+// ParticleReal, which the loop corrects (only needed for r at the very bottom of the cell; capped so it cannot hang).
+// The random draw r is not changed.
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+ParticleReal place_in_cell (Real r, int ic, Real plo, Real dxi) noexcept
+{
+    ParticleReal x = static_cast<ParticleReal>(plo)
+                   + (static_cast<ParticleReal>(ic) + static_cast<ParticleReal>(r)) / static_cast<ParticleReal>(dxi);
+    const ParticleReal step_floor = ParticleReal(1.) / static_cast<ParticleReal>(dxi);
+    for (int it = 0; it < 64; ++it) {
+        const int c = static_cast<int>(amrex::Math::floor((x - plo)*dxi));   // same expression as getParticleCell
+        if (c == ic) { break; }
+        const ParticleReal step = std::numeric_limits<ParticleReal>::epsilon() * amrex::max(std::abs(x), step_floor);
+        x = (c < ic) ? x + step : x - step;
+    }
+    return x;
+}
+}
+
 void
 StochasticPC::InitParticles (MultiFab& phi_fine,
                              ExternalPotential const& external_potential,
@@ -66,6 +91,7 @@ StochasticPC::AddParticles (MultiFab& phi_fine, const BoxArray& ba_to_exclude,
     BL_PROFILE("StochasticPC::AddParticles");
 
     const auto dx = Geom(lev).CellSizeArray();
+    const auto dxi = Geom(lev).InvCellSizeArray();
     const auto plo = Geom(lev).ProbLoArray();
     EnsembleDirection ens_flag{
         AMREX_D_DECL(ensemble_dir[0], ensemble_dir[1], ensemble_dir[2])};
@@ -234,34 +260,25 @@ StochasticPC::AddParticles (MultiFab& phi_fine, const BoxArray& ba_to_exclude,
                     }
                 }
 
-                // Compute positions and clamp to the open interval [cell_lo, cell_hi).
-                // The gap must be 1 ULP at the cell boundary value, not at dx — especially
-                // in float precision with unity dx (ensemble direction), where (j + r[1])
-                // can round to j+1 before the multiply, placing the particle on the boundary.
-                // Using epsilon()*abs(cell_hi) gives the correct ULP-scaled gap regardless
-                // of cell index magnitude or grid spacing.
-                Real x_hi = plo[0] + (i+1)*dx[0];
-                Real x = amrex::min(plo[0] + (i + r[0])*dx[0],
-                                    x_hi - std::numeric_limits<amrex::Real>::epsilon()*std::abs(x_hi));
-                Real y_hi = plo[1] + (j+1)*dx[1];
-                Real y = amrex::min(plo[1] + (j + r[1])*dx[1],
-                                    y_hi - std::numeric_limits<amrex::Real>::epsilon()*std::abs(y_hi));
-#if (AMREX_SPACEDIM == 3)
-                Real z_hi = plo[2] + (k+1)*dx[2];
-                Real z = amrex::min(plo[2] + (k + r[2])*dx[2],
-                                    z_hi - std::numeric_limits<amrex::Real>::epsilon()*std::abs(z_hi));
-#endif
+                // Positions in particle precision that bin into their own cell (i, j, k) exactly as getParticleCell
+                // bins them (see place_in_cell). r is limited to [0, 1 - eps] of amrex::Real: amrex::Random can return
+                // exactly 1 on the GPU, and the margin keeps the particle a fraction ~1e-7 of the cell below its upper
+                // face, clear of the periodic round-off domain.
+                const Real rmax = Real(1.) - std::numeric_limits<Real>::epsilon();
+                AMREX_D_TERM( const ParticleReal px = place_in_cell(amrex::Clamp(r[0], Real(0.), rmax), i, plo[0], dxi[0]);,
+                              const ParticleReal py = place_in_cell(amrex::Clamp(r[1], Real(0.), rmax), j, plo[1], dxi[1]);,
+                              const ParticleReal pz = place_in_cell(amrex::Clamp(r[2], Real(0.), rmax), k, plo[2], dxi[2]););
 
                 p.id()  = ip + id_start;
                 p.cpu() = my_cpu;
 
-                AMREX_D_TERM( p.pos(0) = x;,
-                              p.pos(1) = y;,
-                              p.pos(2) = z;);
+                AMREX_D_TERM( p.pos(0) = px;,
+                              p.pos(1) = py;,
+                              p.pos(2) = pz;);
 
-                AMREX_D_TERM( p.rdata(RealIdx::xold) = x;,
-                              p.rdata(RealIdx::yold) = y;,
-                              p.rdata(RealIdx::zold) = z;);
+                AMREX_D_TERM( p.rdata(RealIdx::xold) = px;,
+                              p.rdata(RealIdx::yold) = py;,
+                              p.rdata(RealIdx::zold) = pz;);
             }
         });
     }
