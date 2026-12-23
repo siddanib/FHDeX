@@ -24,5 +24,6 @@ model:
   act_func:
     _target_: "torch.nn.ReLU"
   residual_con: true
+  pos_newest_first: false   # positional codes from the newest token; false = oldest first (stage1_block1)
   file_name: ""             # checkpoint to resume from ("" = from scratch)
   epoch_start: 0

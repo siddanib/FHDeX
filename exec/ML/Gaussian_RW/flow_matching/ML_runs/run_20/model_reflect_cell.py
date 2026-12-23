@@ -29,13 +29,16 @@ class Flow_Transformer_Cell(Flow_Base):
                  nhead=4, num_encoder_layers=3, num_decoder_layers=3,
                  dim_feedforward=None, dropout=0.1,
                  max_len=1000, d_embed=64, n_layers=2, act_func=nn.ReLU(),
-                 residual_con=True, hist_mirror_sign=1.0):
+                 residual_con=True, hist_mirror_sign=1.0, pos_newest_first=False):
         super().__init__()
         self.input_N_dim = input_N_dim
         # mirror action on the history channels: flip the channel axis, times this sign (+1 gross, -1 net currents)
         # non-persistent: not part of the state_dict, so checkpoints written before this flag existed still load;
         # the value is restored from the checkpoint's 'history_mirror_sign' metadata at construction
         self.register_buffer("hist_mirror_sign", torch.tensor(float(hist_mirror_sign)), persistent=False)
+        # positional codes counted from the newest token (lag k has the same code for every history length);
+        # False: from the oldest token, as stage1_block1 was trained
+        self.pos_newest_first = bool(pos_newest_first)
         self.input_F_dim = input_F_dim
         self.target_dim = target_dim
         self.d_model = d_model
@@ -113,11 +116,18 @@ class Flow_Transformer_Cell(Flow_Base):
         out_refl = self.decode(tgt * self.mirror, memory_refl, t)
         return 0.5 * (out_org + out_refl * self.mirror)
 
+    def _pos(self, x):
+        """Positional codes: oldest token = position 0 (default, stage1_block1), or with pos_newest_first the
+        newest token = position 0, so that lag k has the same code for every history length."""
+        if self.pos_newest_first:
+            return self.pos_enc(x.flip(dims=[-2])).flip(dims=[-2])
+        return self.pos_enc(x)
+
     def encode(self, src_N, src_F):
         """History encoders -> decoder memory (B, S + S-1, d_model). Independent of target and time."""
-        src_N_emb = self.pos_enc(self.input_N_proj(src_N))
+        src_N_emb = self._pos(self.input_N_proj(src_N))
         memory_N = self.encoder_N(src_N_emb) + self.type_embed(self.type_N.to(src_N.device))
-        src_F_emb = self.pos_enc(self.input_F_proj(src_F))
+        src_F_emb = self._pos(self.input_F_proj(src_F))
         memory_F = self.encoder_F(src_F_emb) + self.type_embed(self.type_F.to(src_F.device))
         return torch.cat([memory_N, memory_F], dim=-2)
 

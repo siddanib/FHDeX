@@ -9,7 +9,7 @@ depend on the noisy target or the flow time) and run only the decoder inside the
                                                    where the DeepONet branch has no encoder)
 Shapes: tgt (B, 1, 2), src_N (B, S, 1), src_F (B, S-1, 4) with channels (d_L, a_L, a_R, d_R), t (B, 1, 1);
 inputs divided by n_scale = 51 as in training.
-Usage (from run_20): python script_model_cell.py [single|double] [cpu|gpu]
+Usage (from run_20): python script_model_cell.py [single|double] [cpu|gpu] [model folder, default ./outputs/stage1_block1/]
 """
 import sys
 from typing import Tuple
@@ -24,13 +24,14 @@ torch.set_default_dtype(t_dtype)
 torch.set_default_device(t_device)
 torch.autograd.set_grad_enabled(False)
 
-model_folder = "./outputs/stage1_block1/"
+model_folder = sys.argv[3] if len(sys.argv) > 3 else "./outputs/stage1_block1/"
 ck = torch.load(model_folder + "flow_cell_best.tar", map_location=torch.device(t_device), weights_only=False)
 
 flow = Flow_Transformer_Cell(input_N_dim=1, input_F_dim=4, target_dim=2, d_model=ck["d_model"], nhead=ck["n_head"],
                              num_encoder_layers=ck["n_layers"], num_decoder_layers=ck["n_layers"], dropout=0.,
                              max_len=50, d_embed=ck["d_model"], n_layers=ck["n_layers"], act_func=torch.nn.ReLU(),
-                             residual_con=True, hist_mirror_sign=1.0)
+                             residual_con=True, hist_mirror_sign=1.0,
+                             pos_newest_first=bool(ck.get("pos_newest_first", False)))
 flow.load_state_dict(ck["model_state_dict"])
 # Dropout needs to be turned off for symmetry
 flow.train(False)

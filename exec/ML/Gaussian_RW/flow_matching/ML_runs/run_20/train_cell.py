@@ -77,7 +77,8 @@ def save(path, flow, optimizer, cfg, **extra):
                     p0=cells.P0, n_scale=cfg.n_scale, history_length=cfg.model.history_length,
                     d_model=cfg.model.d_model, n_layers=cfg.model.n_layers, n_head=cfg.model.n_head,
                     learning_rate=cfg.learning_rate, max_lr=cfg.max_lr, dequantized=bool(cfg.deq.enabled),
-                    base_min_trials=1 if cfg.deq.enabled else 0, deq=dict(cfg.deq), **extra), path)
+                    base_min_trials=1 if cfg.deq.enabled else 0, deq=dict(cfg.deq),
+                    pos_newest_first=bool(cfg.model.get("pos_newest_first", False)), **extra), path)
 
 
 @hydra.main(version_base=None, config_path="./conf", config_name="config_cell")
@@ -92,7 +93,8 @@ def main(cfg):
                                  num_decoder_layers=cfg.model.n_layers, dropout=cfg.model.dropout, max_len=50,
                                  d_embed=cfg.model.d_model, n_layers=cfg.model.n_layers,
                                  act_func=instantiate(cfg.model.act_func), residual_con=cfg.model.residual_con,
-                                 hist_mirror_sign=1.0)
+                                 hist_mirror_sign=1.0,
+                                 pos_newest_first=bool(cfg.model.get("pos_newest_first", False)))
     optimizer = torch.optim.AdamW(flow.parameters(), cfg.learning_rate)
     scheduler = torch.optim.lr_scheduler.CyclicLR(optimizer, base_lr=cfg.learning_rate, max_lr=cfg.max_lr,
                                                   step_size_up=2 * cfg.n_iter_per_epoch)
